@@ -1,0 +1,10 @@
+[
+  {
+    "Path": "/dev/topofabric/vf-a0",
+    "ContainerPath": "/dev/topofabric/vf-a0",
+    "Type": "c",
+    "Major": 240,
+    "Minor": 1,
+    "Permissions": "rw"
+  }
+]
