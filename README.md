@@ -11,6 +11,21 @@ The repository intentionally operates on caller-supplied directories. It never
 opens host `/sys` or `/dev`, never creates device nodes, and needs no elevated
 permissions.
 
+## PF attachment
+
+A request may set `include_pf` to inject each selected VF's physical control
+function alongside it. Attached PFs do not count toward `request.count`: the
+count always refers to VFs, while the closure published in the CDI manifest is
+the union of requested VFs and distinct attached PFs.
+
+An attached PF is admitted only when it is present, healthy, and not already
+reserved by another isolation domain; a reservation can never be bypassed by
+pulling a PF in as an attachment. PF device nodes pass through the same
+container-path collision and permission checks as VF nodes. Allocations record
+`requested_function_ids` and `attached_pf_function_ids` separately, read-back
+validation labels every device with its `topofabric.io/role` (`vf` or `pf`),
+and releasing an allocation returns its VFs and PFs together.
+
 ## Quick start
 
 ```sh

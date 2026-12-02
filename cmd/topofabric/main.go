@@ -34,6 +34,7 @@ func demo(args []string) {
 	stateDir := fs.String("state", "./var", "state directory")
 	count := fs.Int("count", 2, "number of functions")
 	sameNUMA := fs.Bool("same-numa", true, "require one NUMA node")
+	includePF := fs.Bool("include-pf", false, "attach each VF's physical control function without counting it")
 	fs.Parse(args)
 	store, err := state.Open(*stateDir)
 	check(err)
@@ -43,7 +44,7 @@ func demo(args []string) {
 		_, err = service.Observe(discovery.Scanner{Root: *root})
 		check(err)
 	}
-	receipt, err := service.Allocate(model.Request{ID: "demo", Count: *count, RequireSameNUMA: *sameNUMA, RequireDistinctPF: true})
+	receipt, err := service.Allocate(model.Request{ID: "demo", Count: *count, RequireSameNUMA: *sameNUMA, RequireDistinctPF: true, IncludePF: *includePF})
 	check(err)
 	printJSON(receipt)
 }

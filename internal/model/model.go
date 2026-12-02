@@ -63,11 +63,17 @@ type Request struct {
 }
 
 type Allocation struct {
-	ID                    string            `json:"id"`
-	RequestID             string            `json:"request_id"`
-	ObservationGeneration uint64            `json:"observation_generation"`
-	ManifestGeneration    uint64            `json:"manifest_generation"`
-	FunctionIDs           []string          `json:"function_ids"`
+	ID                    string   `json:"id"`
+	RequestID             string   `json:"request_id"`
+	ObservationGeneration uint64   `json:"observation_generation"`
+	ManifestGeneration    uint64   `json:"manifest_generation"`
+	FunctionIDs           []string `json:"function_ids"`
+	// RequestedFunctionIDs holds the VFs the request actually counted.
+	RequestedFunctionIDs []string `json:"requested_function_ids,omitempty"`
+	// AttachedPFFunctionIDs holds the physical control functions injected
+	// because the request set include_pf. They are part of FunctionIDs and the
+	// reservation, but never counted against Request.Count.
+	AttachedPFFunctionIDs []string          `json:"attached_pf_function_ids,omitempty"`
 	ResolvedNodes         map[string]string `json:"resolved_nodes"`
 	CreatedAt             time.Time         `json:"created_at"`
 	Stale                 bool              `json:"stale"`

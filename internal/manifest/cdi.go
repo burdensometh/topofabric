@@ -42,6 +42,35 @@ type Hook struct {
 	Args     []string `json:"args,omitempty"`
 }
 
+const (
+	roleVF = "vf"
+	rolePF = "pf"
+	// RoleAnnotation marks whether a rendered device was explicitly requested
+	// (vf) or attached as a physical control function (pf).
+	RoleAnnotation = "topofabric.io/role"
+)
+
+// validatePermissions enforces the CDI device-node permission alphabet so an
+// attached PF control node is admitted under the same rules as a VF node.
+func validatePermissions(perms string) error {
+	if perms == "" {
+		return errors.New("empty permissions")
+	}
+	seen := map[rune]bool{}
+	for _, r := range perms {
+		switch r {
+		case 'r', 'w', 'm':
+		default:
+			return fmt.Errorf("invalid permission %q in %q", r, perms)
+		}
+		if seen[r] {
+			return fmt.Errorf("repeated permission %q in %q", r, perms)
+		}
+		seen[r] = true
+	}
+	return nil
+}
+
 func Render(inv model.Inventory, alloc model.Allocation) (Spec, error) {
 	if err := inv.Validate(); err != nil {
 		return Spec{}, err
@@ -56,6 +85,7 @@ func Render(inv model.Inventory, alloc model.Allocation) (Spec, error) {
 	sort.Strings(ids)
 	devices := make([]Device, 0, len(ids))
 	seenPaths := map[string]string{}
+	seenNames := map[string]bool{}
 	for _, id := range ids {
 		f, ok := inv.Functions[id]
 		if !ok {
@@ -63,10 +93,16 @@ func Render(inv model.Inventory, alloc model.Allocation) (Spec, error) {
 		}
 		nodes := make([]Node, 0, len(f.Nodes))
 		for _, n := range f.Nodes {
+			if err := validatePermissions(n.Permissions); err != nil {
+				return Spec{}, fmt.Errorf("function %s node %s: %w", id, n.Path, err)
+			}
 			target := n.ContainerPath
 			if target == "" {
 				target = n.Path
 			}
+			// Collision check spans every device in the spec, so an attached
+			// PF control node cannot shadow a VF node (or another PF node) in
+			// the container namespace.
 			if prior := seenPaths[target]; prior != "" && prior != n.Path {
 				return Spec{}, fmt.Errorf("container path %s maps both %s and %s", target, prior, n.Path)
 			}
@@ -74,7 +110,16 @@ func Render(inv model.Inventory, alloc model.Allocation) (Spec, error) {
 			nodes = append(nodes, Node{HostPath: n.Path, Path: target, Type: n.Type, Permissions: n.Permissions})
 		}
 		sort.Slice(nodes, func(i, j int) bool { return nodes[i].Path < nodes[j].Path })
-		devices = append(devices, Device{Name: safeName(id), ContainerEdits: ContainerEdits{DeviceNodes: nodes, Env: []string{"TOPOFABRIC_FUNCTION=" + id, "TOPOFABRIC_GENERATION=" + fmt.Sprint(inv.Generation)}}, Annotations: map[string]string{"topofabric.io/pci": f.PCIAddress, "topofabric.io/pf": f.PF, "topofabric.io/iommu": fmt.Sprint(f.IOMMUGroup), "topofabric.io/numa": fmt.Sprint(f.NUMANode)}})
+		name := safeName(id)
+		if seenNames[name] {
+			return Spec{}, fmt.Errorf("sanitized device name %q collides", name)
+		}
+		seenNames[name] = true
+		role := roleVF
+		if f.VFIndex < 0 {
+			role = rolePF
+		}
+		devices = append(devices, Device{Name: name, ContainerEdits: ContainerEdits{DeviceNodes: nodes, Env: []string{"TOPOFABRIC_FUNCTION=" + id, "TOPOFABRIC_GENERATION=" + fmt.Sprint(inv.Generation)}}, Annotations: map[string]string{"topofabric.io/pci": f.PCIAddress, "topofabric.io/pf": f.PF, "topofabric.io/iommu": fmt.Sprint(f.IOMMUGroup), "topofabric.io/numa": fmt.Sprint(f.NUMANode), "topofabric.io/role": role}})
 	}
 	return Spec{CDIVersion: "0.6.0", Kind: "topofabric.io/device", Devices: devices, Annotations: map[string]string{"topofabric.io/allocation": alloc.ID, "topofabric.io/request": alloc.RequestID, "topofabric.io/observation-generation": fmt.Sprint(inv.Generation), "topofabric.io/manifest-generation": fmt.Sprint(alloc.ManifestGeneration)}}, nil
 }

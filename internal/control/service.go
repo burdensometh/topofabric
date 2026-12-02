@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 	"topofabric/internal/discovery"
@@ -68,6 +69,9 @@ func (s *Service) allocateLocked(req model.Request, queueOnFailure bool) (model.
 		return model.Receipt{Operation: "queued", ObservationGeneration: view.Inventory.Generation, Pending: &p}, nil
 	}
 	allocationID := fmt.Sprintf("alloc-%s-g%d", req.ID, view.Inventory.Generation)
+	if err := validateResult(result, req); err != nil {
+		return model.Receipt{}, err
+	}
 	nodes := map[string]string{}
 	for _, id := range result.FunctionIDs {
 		f := view.Inventory.Functions[id]
@@ -75,7 +79,17 @@ func (s *Service) allocateLocked(req model.Request, queueOnFailure bool) (model.
 			nodes[alias] = path
 		}
 	}
-	a := model.Allocation{ID: allocationID, RequestID: req.ID, ObservationGeneration: view.Inventory.Generation, ManifestGeneration: view.Sequence + 2, FunctionIDs: result.FunctionIDs, ResolvedNodes: nodes, CreatedAt: s.now()}
+	a := model.Allocation{
+		ID:                    allocationID,
+		RequestID:             req.ID,
+		ObservationGeneration: view.Inventory.Generation,
+		ManifestGeneration:    view.Sequence + 2,
+		FunctionIDs:           result.FunctionIDs,
+		RequestedFunctionIDs:  result.RequestedIDs,
+		AttachedPFFunctionIDs: result.AttachedPFIDs,
+		ResolvedNodes:         nodes,
+		CreatedAt:             s.now(),
+	}
 	if err := s.Store.CommitAllocation(a); err != nil {
 		return model.Receipt{}, err
 	}
@@ -202,4 +216,41 @@ func (s *Service) now() time.Time {
 		return s.Clock().UTC()
 	}
 	return time.Now().UTC()
+}
+
+// validateResult enforces the PF-injection contract at the orchestration
+// boundary: requested units are always VFs and keep their count, attached PFs
+// are physical functions excluded from that count, and the two sets partition
+// the published closure without overlap.
+func validateResult(result matcher.Result, req model.Request) error {
+	if len(result.RequestedIDs) != req.Count {
+		return fmt.Errorf("matcher returned %d requested functions for count %d", len(result.RequestedIDs), req.Count)
+	}
+	seen := map[string]bool{}
+	for _, id := range result.RequestedIDs {
+		if seen[id] {
+			return fmt.Errorf("requested function %s repeated", id)
+		}
+		seen[id] = true
+	}
+	for _, id := range result.AttachedPFIDs {
+		if seen[id] {
+			return fmt.Errorf("attached pf %s also counted as requested", id)
+		}
+		seen[id] = true
+	}
+	if len(seen) != len(result.FunctionIDs) {
+		return fmt.Errorf("closure of %d functions does not match %d requested plus %d attached", len(result.FunctionIDs), len(result.RequestedIDs), len(result.AttachedPFIDs))
+	}
+	merged := append(append([]string(nil), result.RequestedIDs...), result.AttachedPFIDs...)
+	sort.Strings(merged)
+	closed := append([]string(nil), result.FunctionIDs...)
+	sort.Strings(closed)
+	if strings.Join(merged, "|") != strings.Join(closed, "|") {
+		return errors.New("closure does not equal requested functions plus attached pfs")
+	}
+	if !req.IncludePF && len(result.AttachedPFIDs) != 0 {
+		return errors.New("attached pfs present although include_pf is disabled")
+	}
+	return nil
 }

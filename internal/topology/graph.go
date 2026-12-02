@@ -136,29 +136,95 @@ func (g *Graph) PFSummaries() []GroupSummary {
 	return out
 }
 
-func (g *Graph) Closure(ids []string, includePF bool) ([]string, error) {
-	seen := map[string]bool{}
+// IsPhysicalFunction reports whether id is a physical (control) function.
+// Physical functions carry VFIndex - 1; virtual functions carry their VF ordinal.
+func (g *Graph) IsPhysicalFunction(id string) bool {
+	f, ok := g.Functions[id]
+	return ok && f.VFIndex < 0
+}
+
+// ClosureDetail expands a set of requested virtual functions into the functions
+// that must be injected into the container. Requested holds exactly the VFs the
+// caller asked for (one per requested unit); AttachedPF holds the distinct
+// physical control functions pulled in because includePF is set. A physical
+// function is never counted as a requested unit.
+//
+// An attached PF is only admitted when it exists, is healthy, and is not
+// reserved by another isolation domain. A PF reserved by owner itself is
+// harmless (idempotent re-attachment within the same allocation attempt).
+func (g *Graph) ClosureDetail(ids []string, includePF bool, reserved map[string]string, owner string) (requested []string, attachedPF []string, err error) {
+	seenRequested := map[string]bool{}
+	seenPF := map[string]bool{}
 	for _, id := range ids {
 		f, ok := g.Functions[id]
 		if !ok {
-			return nil, fmt.Errorf("unknown function %s", id)
+			return nil, nil, fmt.Errorf("unknown function %s", id)
 		}
-		seen[id] = true
-		if includePF {
-			for _, peer := range g.ByPF[f.PF] {
-				if g.Functions[peer].VFIndex < 0 {
-					seen[peer] = true
-				}
-			}
+		if !seenRequested[id] {
+			seenRequested[id] = true
+			requested = append(requested, id)
+		}
+		if !includePF {
+			continue
+		}
+		pfID := physicalOf(g, f.PF)
+		if pfID == "" {
+			return nil, nil, fmt.Errorf("%w: no physical function for pf %s", ErrAttachedPFMissing, f.PF)
+		}
+		pf := g.Functions[pfID]
+		if pf.Health != model.Healthy {
+			return nil, nil, fmt.Errorf("%w: pf %s is %s", ErrAttachedPFUnhealthy, pfID, pf.Health)
+		}
+		if holder := reserved[pfID]; holder != "" && holder != owner {
+			return nil, nil, fmt.Errorf("%w: pf %s held by %s", ErrAttachedPFReserved, pfID, holder)
+		}
+		if !seenPF[pfID] {
+			seenPF[pfID] = true
+			attachedPF = append(attachedPF, pfID)
 		}
 	}
-	out := make([]string, 0, len(seen))
-	for id := range seen {
-		out = append(out, id)
+	sort.Strings(requested)
+	sort.Strings(attachedPF)
+	return requested, attachedPF, nil
+}
+
+// physicalOf returns the function id whose own PF identity equals pf, or "".
+func physicalOf(g *Graph, pf string) string {
+	for _, id := range g.ByPF[pf] {
+		if g.Functions[id].VFIndex < 0 {
+			return id
+		}
+	}
+	return ""
+}
+
+// Closure keeps the merged (requested + attached) sorted view used by callers
+// that do not need the role split. It applies the same admission checks as
+// ClosureDetail.
+func (g *Graph) Closure(ids []string, includePF bool, reserved map[string]string, owner string) ([]string, error) {
+	requested, attached, err := g.ClosureDetail(ids, includePF, reserved, owner)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(requested)+len(attached))
+	for _, id := range append(append([]string(nil), requested...), attached...) {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
 	}
 	sort.Strings(out)
 	return out, nil
 }
+
+// Attached-PF admission failures are exported so the matcher can attribute
+// rejections without parsing error text.
+var (
+	ErrAttachedPFReserved  = errors.New("attached physical function reserved")
+	ErrAttachedPFUnhealthy = errors.New("attached physical function unhealthy")
+	ErrAttachedPFMissing   = errors.New("attached physical function missing")
+)
 
 func (g *Graph) ValidateIOMMUClosure(ids []string) error {
 	selected := map[string]bool{}

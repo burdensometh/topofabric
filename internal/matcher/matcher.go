@@ -12,10 +12,16 @@ import (
 var ErrNoMatch = errors.New("no device group satisfies request")
 
 type Result struct {
-	FunctionIDs []string       `json:"function_ids"`
-	Score       Score          `json:"score"`
-	Considered  int            `json:"considered"`
-	Rejected    map[string]int `json:"rejected"`
+	FunctionIDs []string `json:"function_ids"`
+	// RequestedIDs holds exactly the virtual functions the request counted.
+	RequestedIDs []string `json:"requested_ids"`
+	// AttachedPFIDs holds the physical control functions injected alongside
+	// the requested VFs because IncludePF was set. They never count toward
+	// Request.Count.
+	AttachedPFIDs []string       `json:"attached_pf_ids,omitempty"`
+	Score         Score          `json:"score"`
+	Considered    int            `json:"considered"`
+	Rejected      map[string]int `json:"rejected"`
 }
 type Score struct {
 	NUMADistance int    `json:"numa_distance"`
@@ -61,8 +67,9 @@ func (m Matcher) Match(req model.Request) (Result, error) {
 				rejected["group-constraint"]++
 				return
 			}
-			closed, err := m.Graph.Closure(chosen, req.IncludePF)
+			closed, err := m.Graph.Closure(chosen, req.IncludePF, m.Reserved, req.ID)
 			if err != nil {
+				rejected[closureReason(err)]++
 				return
 			}
 			if len(closed) < req.Count {
@@ -72,6 +79,11 @@ func (m Matcher) Match(req model.Request) (Result, error) {
 			if !found || less(score, best.Score) {
 				found = true
 				best.FunctionIDs = append([]string(nil), closed...)
+				best.RequestedIDs = append([]string(nil), chosen...)
+				sort.Strings(best.RequestedIDs)
+				if req.IncludePF {
+					best.AttachedPFIDs = m.attachedPFs(closed)
+				}
 				best.Score = score
 			}
 			return
@@ -189,6 +201,32 @@ func less(a, b Score) bool {
 	return a.StableKey < b.StableKey
 }
 
+// attachedPFs partitions a closure into its physical control functions.
+func (m Matcher) attachedPFs(closure []string) []string {
+	out := []string{}
+	for _, id := range closure {
+		if m.Graph.IsPhysicalFunction(id) {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// closureReason maps topology admission failures to stable rejection counters.
+func closureReason(err error) string {
+	switch {
+	case errors.Is(err, topology.ErrAttachedPFReserved):
+		return "attached-pf-reserved"
+	case errors.Is(err, topology.ErrAttachedPFUnhealthy):
+		return "attached-pf-unhealthy"
+	case errors.Is(err, topology.ErrAttachedPFMissing):
+		return "attached-pf-missing"
+	default:
+		return "attached-pf"
+	}
+}
+
 func Reserve(reserved map[string]string, allocationID string, ids []string) error {
 	if allocationID == "" {
 		return errors.New("allocation id required")
@@ -236,12 +274,20 @@ func (m Matcher) Reference(req model.Request) (Result, error) {
 				}
 			}
 			if ok && referenceGroupValid(m.Graph, pick, req) {
-				closed, _ := m.Graph.Closure(pick, req.IncludePF)
+				closed, err := m.Graph.Closure(pick, req.IncludePF, m.Reserved, req.ID)
+				if err != nil {
+					return
+				}
 				s := m.score(closed, req)
 				best.Considered++
 				if !found || less(s, best.Score) {
 					found = true
 					best.FunctionIDs = append([]string(nil), closed...)
+					best.RequestedIDs = append([]string(nil), pick...)
+					sort.Strings(best.RequestedIDs)
+					if req.IncludePF {
+						best.AttachedPFIDs = m.attachedPFs(closed)
+					}
 					best.Score = s
 				}
 			}
