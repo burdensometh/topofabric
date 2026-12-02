@@ -9,13 +9,14 @@ import (
 	"topofabric/internal/control"
 	"topofabric/internal/discovery"
 	"topofabric/internal/manifest"
+	"topofabric/internal/migration"
 	"topofabric/internal/model"
 	"topofabric/internal/state"
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		fatal("usage: topofabric <demo|inspect|health> [flags]")
+		fatal("usage: topofabric <demo|inspect|health|migrate> [flags]")
 	}
 	switch os.Args[1] {
 	case "demo":
@@ -24,8 +25,16 @@ func main() {
 		inspect(os.Args[2:])
 	case "health":
 		health(os.Args[2:])
+	case "migrate", "migration":
+		migrateCmd(os.Args[2:])
 	default:
 		fatal("unknown command %s", os.Args[1])
+	}
+}
+
+func migrateCmd(args []string) {
+	if err := migration.RunCLI(args, os.Stdout); err != nil {
+		check(err)
 	}
 }
 func demo(args []string) {
