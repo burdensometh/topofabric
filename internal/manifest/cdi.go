@@ -126,6 +126,13 @@ type Publication struct {
 	Bytes  int64  `json:"bytes"`
 }
 
+// PathFor returns the deterministic final manifest path for an allocation ID.
+// Retries and crash repair reuse this path, so one allocation never produces
+// a second manifest document.
+func (p Publisher) PathFor(allocationID string) string {
+	return filepath.Join(p.Dir, safeName(allocationID)+".json")
+}
+
 func (p Publisher) Publish(name string, spec Spec) (Publication, error) {
 	if p.Dir == "" {
 		return Publication{}, errors.New("publication directory required")
@@ -133,7 +140,7 @@ func (p Publisher) Publish(name string, spec Spec) (Publication, error) {
 	if err := os.MkdirAll(p.Dir, 0o750); err != nil {
 		return Publication{}, err
 	}
-	final := filepath.Join(p.Dir, safeName(name)+".json")
+	final := p.PathFor(name)
 	tmp, err := os.CreateTemp(p.Dir, ".topofabric-*.tmp")
 	if err != nil {
 		return Publication{}, err

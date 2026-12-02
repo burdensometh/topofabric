@@ -44,7 +44,86 @@ func (s *Service) Observe(scanner discovery.Scanner) (model.Inventory, error) {
 func (s *Service) Allocate(req model.Request) (model.Receipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Coordinate with other processes sharing this state directory and catch
+	// up on journal events they durably appended (for example a concurrent
+	// allocator that won the contested function). The lock is released by the
+	// kernel if this process is killed mid-transaction.
+	lock, err := state.AcquireFileLock(filepath.Join(s.Store.Dir(), "topofabric.lock"))
+	if err != nil {
+		return model.Receipt{}, fmt.Errorf("acquire allocation lock: %w", err)
+	}
+	defer lock.Release()
+	if err := s.Store.Refresh(); err != nil {
+		return model.Receipt{}, fmt.Errorf("refresh state before allocation: %w", err)
+	}
+	// Idempotency keyed by request ID: a retry returns the outcome already
+	// persisted for this request instead of claiming another device set or
+	// rendering a second manifest.
+	if receipt, found := s.replayExistingLocked(req); found {
+		return receipt, nil
+	}
 	return s.allocateLocked(req, true)
+}
+
+// replayExistingLocked returns the durable outcome previously recorded for
+// req.ID. The caller holds s.mu and the state-directory lock.
+func (s *Service) replayExistingLocked(req model.Request) (model.Receipt, bool) {
+	view := s.Store.View()
+	for _, a := range view.Allocations {
+		if a.RequestID != req.ID {
+			continue
+		}
+		alloc := a
+		receipt := model.Receipt{
+			Operation:             "allocated",
+			ObservationGeneration: alloc.ObservationGeneration,
+			Allocation:            &alloc,
+		}
+		if record, ok := view.Manifests[alloc.ID]; ok {
+			receipt.ManifestPath = record.Path
+			return receipt, true
+		}
+		// The allocation committed (and therefore owns its reservations) but
+		// the manifest record is missing — the process likely exited between
+		// publication and the manifest event. Complete the SAME allocation's
+		// publication instead of allocating again.
+		if path, repairErr := s.repairManifestLocked(alloc, view.Inventory); repairErr == nil {
+			receipt.ManifestPath = path
+		}
+		return receipt, true
+	}
+	if p, ok := view.Pending[req.ID]; ok {
+		pending := p
+		return model.Receipt{Operation: "queued", ObservationGeneration: view.Inventory.Generation, Pending: &pending}, true
+	}
+	return model.Receipt{}, false
+}
+
+// repairManifestLocked re-registers an already-published manifest or
+// re-publishes the same allocation's deterministic manifest document. It never
+// creates a new allocation or a second manifest path.
+func (s *Service) repairManifestLocked(a model.Allocation, inv model.Inventory) (string, error) {
+	path := s.Publisher.PathFor(a.ID)
+	if _, pub, err := manifest.Read(path); err == nil {
+		record := state.ManifestRecord{AllocationID: a.ID, Generation: a.ManifestGeneration, Path: pub.Path, SHA256: pub.SHA256, PublishedAt: s.now()}
+		if err := s.Store.RecordManifest(record); err != nil {
+			return "", err
+		}
+		return pub.Path, nil
+	}
+	spec, err := manifest.Render(inv, a)
+	if err != nil {
+		return "", err
+	}
+	pub, err := s.Publisher.Publish(a.ID, spec)
+	if err != nil {
+		return "", err
+	}
+	record := state.ManifestRecord{AllocationID: a.ID, Generation: a.ManifestGeneration, Path: pub.Path, SHA256: pub.SHA256, PublishedAt: s.now()}
+	if err := s.Store.RecordManifest(record); err != nil {
+		return "", err
+	}
+	return pub.Path, nil
 }
 
 func (s *Service) allocateLocked(req model.Request, queueOnFailure bool) (model.Receipt, error) {
@@ -138,8 +217,13 @@ func (s *Service) SetHealth(functionID string, health model.Health) (HealthResul
 			result.StillPending = append(result.StillPending, id)
 			continue
 		}
-		if err := s.Store.Dequeue(id); err != nil && s.Store.View().Pending[id].Request.ID != "" {
-			return HealthResult{}, err
+		// Committing the allocation removes the pending request in the same
+		// journal apply (the allocation event deletes Pending[RequestID]).
+		// Dequeue only as a defensive fallback if it is somehow still tracked.
+		if s.Store.View().Pending[id].Request.ID != "" {
+			if err := s.Store.Dequeue(id); err != nil {
+				return HealthResult{}, err
+			}
 		}
 		result.Rematched = append(result.Rematched, receipt)
 	}

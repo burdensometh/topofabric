@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -37,9 +38,11 @@ type Snapshot struct {
 	Sequence    uint64                      `json:"sequence"`
 }
 type Store struct {
-	mu       sync.RWMutex
-	journal  *Journal
-	snapshot Snapshot
+	mu        sync.RWMutex
+	journal   *Journal
+	snapshot  Snapshot
+	dir       string
+	recovered []string
 }
 
 func Open(dir string) (*Store, error) {
@@ -50,13 +53,20 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{journal: j, snapshot: emptySnapshot()}
+	s := &Store{journal: j, snapshot: emptySnapshot(), dir: dir}
 	for _, e := range events {
 		if err := s.apply(e); err != nil {
 			j.Close()
 			return nil, fmt.Errorf("replay event %d: %w", e.Sequence, err)
 		}
 	}
+	// Crash recovery: reservations are derived from committed allocation
+	// events. Any reserved function whose owning allocation is absent is an
+	// orphan left by a process that died in the reservation/event window;
+	// drop it so a reopened store never carries an ownerless reservation.
+	s.mu.Lock()
+	s.recovered = s.reconcileOrphansLocked()
+	s.mu.Unlock()
 	return s, nil
 }
 func emptySnapshot() Snapshot {
@@ -64,6 +74,71 @@ func emptySnapshot() Snapshot {
 }
 func (s *Store) Close() error      { return s.journal.Close() }
 func (s *Store) Journal() *Journal { return s.journal }
+
+// Dir returns the state directory this store was opened from.
+func (s *Store) Dir() string { return s.dir }
+
+// RecoveredOrphans returns the function IDs whose reservations were reclaimed
+// during the last Open/Refresh reconciliation because their owning
+// allocation event was missing.
+func (s *Store) RecoveredOrphans() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]string(nil), s.recovered...)
+}
+
+// Refresh re-reads the journal and applies events appended by other processes
+// since this store opened (or last refreshed). It also re-anchors the
+// journal's sequence/checksum chain so subsequent appends chain after the
+// newest durable event. Callers that coordinate cross-process mutations hold
+// the state-directory FileLock.
+func (s *Store) Refresh() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	events, validBytes, err := readEvents(s.journal.path)
+	if err != nil {
+		return err
+	}
+	if info, statErr := os.Stat(s.journal.path); statErr == nil && info.Size() != validBytes {
+		// A crashed writer can leave a partial final line. Drop the torn tail
+		// so the next append starts at a clean event boundary.
+		if f, openErr := os.OpenFile(s.journal.path, os.O_RDWR, 0o640); openErr == nil {
+			_ = f.Truncate(validBytes)
+			_ = f.Close()
+		}
+	}
+	for _, e := range events {
+		if e.Sequence > s.snapshot.Sequence {
+			if err := s.apply(e); err != nil {
+				return err
+			}
+		}
+	}
+	if n := len(events); n > 0 {
+		last := events[n-1]
+		s.journal.mu.Lock()
+		s.journal.sequence = last.Sequence
+		s.journal.checksum = last.Checksum
+		s.journal.mu.Unlock()
+	}
+	s.recovered = s.reconcileOrphansLocked()
+	return nil
+}
+
+// reconcileOrphansLocked removes Reserved entries whose owner ID is not a
+// known allocation. The caller must hold s.mu (write).
+func (s *Store) reconcileOrphansLocked() []string {
+	orphans := []string{}
+	for fid, owner := range s.snapshot.Reserved {
+		if _, ok := s.snapshot.Allocations[owner]; !ok {
+			delete(s.snapshot.Reserved, fid)
+			orphans = append(orphans, fid)
+		}
+	}
+	sort.Strings(orphans)
+	s.recovered = append([]string(nil), orphans...)
+	return orphans
+}
 
 func (s *Store) Observe(inv model.Inventory) error {
 	s.mu.Lock()

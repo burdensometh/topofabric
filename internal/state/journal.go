@@ -111,6 +111,13 @@ func (j *Journal) Append(kind string, payload any) (Event, error) {
 		return Event{}, err
 	}
 	line = append(line, '\n')
+	// Always append at the current end: another process sharing the journal
+	// may have grown the file through its own descriptor since this handle
+	// was last positioned. Without this seek the write would overwrite the
+	// tail of a concurrent writer's event.
+	if _, err := j.file.Seek(0, io.SeekEnd); err != nil {
+		return Event{}, err
+	}
 	if _, err := j.file.Write(line); err != nil {
 		return Event{}, err
 	}
