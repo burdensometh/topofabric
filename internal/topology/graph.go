@@ -182,3 +182,27 @@ func (g *Graph) ValidateIOMMUClosure(ids []string) error {
 	}
 	return nil
 }
+
+// HealthyIOMMUGroup returns the sorted IDs of every healthy function that
+// belongs to group. An IOMMU group is the unit of isolation: an allocation
+// that takes any member of the group must cover all of its healthy members.
+func (g *Graph) HealthyIOMMUGroup(group int) []string {
+	out := make([]string, 0, len(g.ByIOMMU[group]))
+	for _, id := range g.ByIOMMU[group] {
+		if g.Functions[id].Health == model.Healthy {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// IOMMUGroups returns all IOMMU group ids present in the graph in sorted order.
+func (g *Graph) IOMMUGroups() []int {
+	out := make([]int, 0, len(g.ByIOMMU))
+	for group := range g.ByIOMMU {
+		out = append(out, group)
+	}
+	sort.Ints(out)
+	return out
+}

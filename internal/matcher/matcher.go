@@ -38,6 +38,9 @@ func (m Matcher) Match(req model.Request) (Result, error) {
 	if req.Count > len(m.Graph.Functions) {
 		return Result{}, fmt.Errorf("%w: requested %d, inventory has %d", ErrNoMatch, req.Count, len(m.Graph.Functions))
 	}
+	if req.RequireSameIOMMU {
+		return m.matchIOMMU(req)
+	}
 	candidates := m.Graph.OrderedHealthy(req.PreferredNUMA)
 	eligible := make([]string, 0, len(candidates))
 	rejected := map[string]int{}
@@ -220,6 +223,9 @@ func Release(reserved map[string]string, allocationID string) []string {
 func (m Matcher) Reference(req model.Request) (Result, error) {
 	if err := req.Validate(); err != nil {
 		return Result{}, err
+	}
+	if req.RequireSameIOMMU {
+		return m.referenceIOMMU(req)
 	}
 	ids := model.SortedFunctionIDs(m.Graph.Functions)
 	best := Result{Rejected: map[string]int{}}

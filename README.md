@@ -23,6 +23,29 @@ go run ./cmd/topofabric inspect --state ./var
 receipt. `inspect` reopens the journal and validates all published mappings against
 the latest persisted inventory.
 
+## Allocation semantics
+
+A request's `count` is the minimum number of functions it needs. When
+`require_same_iommu` is set, the IOMMU group — not the individual function — is
+the allocation unit: the receipt covers **every healthy function in the selected
+group**, never a `count`-sized subset. Groups are ranked by the summed NUMA
+distance to `preferred_numa` (a preference, while `require_same_numa` remains a
+hard constraint) and by the existing PF/IOMMU tie-breaks.
+
+Closure expansion is validated over the whole delivered set, so it can never
+silently include a function that is:
+
+- already reserved by another allocation (`internal/state` reservations);
+- outside `allowed_vendors` / `allowed_devices` / `allowed_drivers`;
+- unhealthy, or on a different NUMA node when `require_same_numa` is set.
+
+If no IOMMU group yields a combination satisfying every constraint, `Match`
+returns `ErrNoMatch`; the control plane then records the request as pending and
+leaves inventory generations, allocations and reservations unchanged (and
+publishes no manifest). Health observations advance the generation and rematch
+pending requests against the healthy closure. The CLI exposes the mode with
+`go run ./cmd/topofabric demo --same-iommu --count 2`.
+
 ## Production packages
 
 - `internal/discovery`: strict synthetic sysfs and device-node discovery
