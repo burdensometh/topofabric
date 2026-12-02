@@ -52,6 +52,13 @@ func (s *Service) allocateLocked(req model.Request, queueOnFailure bool) (model.
 	if view.Inventory.Generation == 0 {
 		return model.Receipt{}, errors.New("no inventory observed")
 	}
+	// Idempotency guard: a waiting request that already holds a durable
+	// allocation must never produce a second allocation or manifest, even if a
+	// health notification is replayed after a restart before the queue entry
+	// is removed.
+	if existing := s.Store.AllocationForRequest(req.ID); existing != "" {
+		return model.Receipt{}, fmt.Errorf("request %s already allocated as %s", req.ID, existing)
+	}
 	graph, err := topology.Build(view.Inventory)
 	if err != nil {
 		return model.Receipt{}, err
@@ -131,10 +138,25 @@ func (s *Service) SetHealth(functionID string, health model.Health) (HealthResul
 		}
 	}
 	sort.Strings(result.StaleAllocations)
-	for _, id := range next.PendingIDs() {
+	for _, id := range next.QueuedOrder() {
 		p := next.Pending[id]
+		// A durable allocation for this request already exists (for example a
+		// rematch that committed before the process restarted and could not
+		// dequeue). Re-driving it must not generate another manifest: drop the
+		// stale queue entry instead.
+		if existing := s.Store.AllocationForRequest(id); existing != "" {
+			if err := s.Store.Dequeue(id); err != nil && s.Store.View().Pending[id].Request.ID != "" {
+				return HealthResult{}, err
+			}
+			continue
+		}
 		receipt, err := s.allocateLocked(p.Request, false)
 		if err != nil {
+			// Persist the refreshed attempt information. QueuedAt and queue
+			// position are untouched by Retry.
+			if rerr := s.Store.Retry(id, p.Attempts+1, err.Error()); rerr != nil {
+				return HealthResult{}, rerr
+			}
 			result.StillPending = append(result.StillPending, id)
 			continue
 		}

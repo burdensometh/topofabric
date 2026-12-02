@@ -18,6 +18,7 @@ const (
 	eventReleased        = "allocation.released"
 	eventQueued          = "request.queued"
 	eventDequeued        = "request.dequeued"
+	eventRetry           = "request.retry"
 	eventManifest        = "manifest.published"
 )
 
@@ -154,6 +155,40 @@ func (s *Store) Dequeue(id string) error {
 	}
 	return s.apply(e)
 }
+
+// Retry records another unsuccessful matching attempt for a queued request.
+// It persists the refreshed attempt count and last no-solution reason while
+// preserving the original queue timestamp and the request's queue position.
+func (s *Store) Retry(id string, attempts int, lastError string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.snapshot.Pending[id]
+	if !ok {
+		return fmt.Errorf("request %s not queued", id)
+	}
+	if attempts < p.Attempts {
+		return fmt.Errorf("attempt count %d does not advance %d", attempts, p.Attempts)
+	}
+	payload := map[string]any{"id": id, "attempts": attempts, "last_error": lastError}
+	e, err := s.journal.Append(eventRetry, payload)
+	if err != nil {
+		return err
+	}
+	return s.apply(e)
+}
+
+// AllocationForRequest returns the durable allocation committed for a request.
+// The empty string means no allocation exists for the request yet.
+func (s *Store) AllocationForRequest(requestID string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, a := range s.snapshot.Allocations {
+		if a.RequestID == requestID {
+			return a.ID
+		}
+	}
+	return ""
+}
 func (s *Store) RecordManifest(r ManifestRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -233,6 +268,22 @@ func (s *Store) apply(e Event) error {
 			return err
 		}
 		delete(s.snapshot.Pending, v["id"])
+	case eventRetry:
+		var v struct {
+			ID        string `json:"id"`
+			Attempts  int    `json:"attempts"`
+			LastError string `json:"last_error"`
+		}
+		if err := json.Unmarshal(e.Payload, &v); err != nil {
+			return err
+		}
+		p, ok := s.snapshot.Pending[v.ID]
+		if !ok {
+			return fmt.Errorf("retry for request %s not queued", v.ID)
+		}
+		p.Attempts = v.Attempts
+		p.LastError = v.LastError
+		s.snapshot.Pending[v.ID] = p
 	case eventManifest:
 		var r ManifestRecord
 		if err := json.Unmarshal(e.Payload, &r); err != nil {
@@ -256,6 +307,9 @@ func cloneSnapshot(in Snapshot) Snapshot {
 	}
 	out.Pending = map[string]model.Pending{}
 	for k, v := range in.Pending {
+		v.Request.AllowedVendors = append([]string(nil), v.Request.AllowedVendors...)
+		v.Request.AllowedDevices = append([]string(nil), v.Request.AllowedDevices...)
+		v.Request.AllowedDrivers = append([]string(nil), v.Request.AllowedDrivers...)
 		out.Pending[k] = v
 	}
 	out.Reserved = cloneStringMap(in.Reserved)
@@ -278,5 +332,23 @@ func (s Snapshot) PendingIDs() []string {
 		out = append(out, id)
 	}
 	sort.Strings(out)
+	return out
+}
+
+// QueuedOrder returns pending request IDs in FIFO queue order: the original
+// QueuedAt timestamp first, with request ID as a deterministic tiebreaker so
+// replaying the journal after a restart restores the same ordering.
+func (s Snapshot) QueuedOrder() []string {
+	out := make([]string, 0, len(s.Pending))
+	for id := range s.Pending {
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		pi, pj := s.Pending[out[i]], s.Pending[out[j]]
+		if !pi.QueuedAt.Equal(pj.QueuedAt) {
+			return pi.QueuedAt.Before(pj.QueuedAt)
+		}
+		return out[i] < out[j]
+	})
 	return out
 }
