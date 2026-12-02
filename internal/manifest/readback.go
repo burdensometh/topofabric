@@ -17,10 +17,14 @@ type Validation struct {
 	Warnings              []string           `json:"warnings,omitempty"`
 }
 type DeviceValidation struct {
-	Name       string            `json:"name"`
-	FunctionID string            `json:"function_id"`
-	Nodes      map[string]string `json:"nodes"`
-	Healthy    bool              `json:"healthy"`
+	Name       string `json:"name"`
+	FunctionID string `json:"function_id"`
+	// OriginalFunctionID carries the function recorded in the manifest when it
+	// differs from the currently associated one (rename or identity conflict),
+	// so the original allocation stays inspectable.
+	OriginalFunctionID string            `json:"original_function_id,omitempty"`
+	Nodes              map[string]string `json:"nodes"`
+	Healthy            bool              `json:"healthy"`
 }
 
 func ValidateReadback(spec Spec, inv model.Inventory) Validation {
@@ -41,14 +45,34 @@ func ValidateReadback(spec Spec, inv model.Inventory) Validation {
 	}
 	for _, d := range spec.Devices {
 		pci := d.Annotations["topofabric.io/pci"]
+		originalID := envValue(d.ContainerEdits.Env, "TOPOFABRIC_FUNCTION")
+		dv := DeviceValidation{Name: d.Name, Nodes: map[string]string{}}
 		f, ok := byPCI[pci]
-		dv := DeviceValidation{Name: d.Name, FunctionID: f.ID, Nodes: map[string]string{}, Healthy: f.Health == model.Healthy}
 		if !ok {
+			dv.OriginalFunctionID = originalID
 			v.Errors = append(v.Errors, fmt.Sprintf("device %s references absent pci %s", d.Name, pci))
 			v.Valid = false
 			v.Devices = append(v.Devices, dv)
 			continue
 		}
+		if originalID != "" && f.ID != originalID {
+			if f.Generation > gen {
+				// The PCI address is now held by a function record observed
+				// after the manifest's observation generation: a different
+				// function reused the slot. Refuse to hand the old allocation
+				// to it automatically.
+				dv.OriginalFunctionID = originalID
+				v.Errors = append(v.Errors, fmt.Sprintf("device %s pci %s identity conflict: manifest allocated %s at observation generation %d but current function %s was observed at generation %d", d.Name, pci, originalID, gen, f.ID, f.Generation))
+				v.Valid = false
+				v.Devices = append(v.Devices, dv)
+				continue
+			}
+			// Same observed identity under a new display name: keep the PCI
+			// association and report the original allocation alongside it.
+			dv.OriginalFunctionID = originalID
+		}
+		dv.FunctionID = f.ID
+		dv.Healthy = f.Health == model.Healthy
 		known := map[string]model.DeviceNode{}
 		for _, n := range f.Nodes {
 			known[n.Path] = n
@@ -79,6 +103,16 @@ func ValidateReadback(spec Spec, inv model.Inventory) Validation {
 	sort.Strings(v.Errors)
 	sort.Strings(v.Warnings)
 	return v
+}
+
+func envValue(env []string, key string) string {
+	prefix := key + "="
+	for _, e := range env {
+		if strings.HasPrefix(e, prefix) {
+			return strings.TrimPrefix(e, prefix)
+		}
+	}
+	return ""
 }
 
 func ResolveAlias(inv model.Inventory, alias string) (string, string, error) {

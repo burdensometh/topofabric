@@ -28,7 +28,12 @@ the latest persisted inventory.
 - `internal/discovery`: strict synthetic sysfs and device-node discovery
 - `internal/topology`: normalized PF/VF, IOMMU and NUMA relationship graph
 - `internal/matcher`: deterministic grouped-device constraint solver
-- `internal/manifest`: CDI rendering, atomic publication and read-back validation
+- `internal/manifest`: CDI rendering, atomic publication and read-back validation.
+  Read-back resolves devices through their persistent PCI identity rather than
+  the CDI display name: a rename keeps the association and still reports the
+  original allocation and current health, while a PCI address reused by a
+  function observed in a newer generation is an identity conflict and never a
+  silent takeover of the old allocation.
 - `internal/state`: checksummed journal, generations, pending requests and recovery
 - `internal/control`: allocation/health orchestration and user-facing receipts
 
