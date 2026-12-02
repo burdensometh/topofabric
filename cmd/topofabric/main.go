@@ -15,7 +15,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fatal("usage: topofabric <demo|inspect|health> [flags]")
+		fatal("usage: topofabric <demo|inspect|health|release> [flags]")
 	}
 	switch os.Args[1] {
 	case "demo":
@@ -24,6 +24,8 @@ func main() {
 		inspect(os.Args[2:])
 	case "health":
 		health(os.Args[2:])
+	case "release":
+		release(os.Args[2:])
 	default:
 		fatal("unknown command %s", os.Args[1])
 	}
@@ -70,6 +72,22 @@ func health(args []string) {
 	defer store.Close()
 	service := control.Service{Store: store, Publisher: manifest.Publisher{Dir: filepath.Join(*stateDir, "cdi")}}
 	result, err := service.SetHealth(*id, model.Health(*value))
+	check(err)
+	printJSON(result)
+}
+func release(args []string) {
+	fs := flag.NewFlagSet("release", flag.ExitOnError)
+	stateDir := fs.String("state", "./var", "state directory")
+	id := fs.String("id", "", "allocation id")
+	fs.Parse(args)
+	if *id == "" {
+		fatal("release requires -id")
+	}
+	store, err := state.Open(*stateDir)
+	check(err)
+	defer store.Close()
+	service := control.Service{Store: store, Publisher: manifest.Publisher{Dir: filepath.Join(*stateDir, "cdi")}}
+	result, err := service.Release(*id)
 	check(err)
 	printJSON(result)
 }

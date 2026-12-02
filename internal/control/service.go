@@ -131,31 +131,72 @@ func (s *Service) SetHealth(functionID string, health model.Health) (HealthResul
 		}
 	}
 	sort.Strings(result.StaleAllocations)
-	for _, id := range next.PendingIDs() {
-		p := next.Pending[id]
-		receipt, err := s.allocateLocked(p.Request, false)
-		if err != nil {
-			result.StillPending = append(result.StillPending, id)
-			continue
-		}
-		if err := s.Store.Dequeue(id); err != nil && s.Store.View().Pending[id].Request.ID != "" {
-			return HealthResult{}, err
-		}
-		result.Rematched = append(result.Rematched, receipt)
+	rematched, stillPending, err := s.rematchPendingLocked()
+	if err != nil {
+		return HealthResult{}, err
 	}
-	sort.Strings(result.StillPending)
+	result.Rematched = rematched
+	result.StillPending = stillPending
 	return result, nil
 }
 
-func (s *Service) Release(allocationID string) error {
+// rematchPendingLocked retries every queued request against the current
+// inventory and reservations. Requests that now match are committed and
+// dequeued; the rest stay queued. It is called after any event that changes
+// the pool of usable functions (health transitions, explicit releases) so
+// pending state never diverges from what the inventory could satisfy.
+func (s *Service) rematchPendingLocked() (rematched []model.Receipt, stillPending []string, err error) {
+	view := s.Store.View()
+	for _, id := range view.PendingIDs() {
+		p := view.Pending[id]
+		receipt, aerr := s.allocateLocked(p.Request, false)
+		if aerr != nil {
+			stillPending = append(stillPending, id)
+			continue
+		}
+		if derr := s.Store.Dequeue(id); derr != nil && s.Store.View().Pending[id].Request.ID != "" {
+			return nil, nil, derr
+		}
+		rematched = append(rematched, receipt)
+	}
+	sort.Strings(stillPending)
+	return rematched, stillPending, nil
+}
+
+// ReleaseResult describes the consistent end state produced by Release:
+// the allocation is gone along with its reservations and manifest record,
+// and every queued request has been retried against the freed functions.
+type ReleaseResult struct {
+	Released     string          `json:"released"`
+	Rematched    []model.Receipt `json:"rematched,omitempty"`
+	StillPending []string        `json:"still_pending,omitempty"`
+}
+
+// Release drops an allocation explicitly. Reservations, the manifest record
+// and the manifest file are removed as one outcome: if the file cannot be
+// removed (and is not already gone) nothing is released and the caller can
+// retry. Afterwards pending requests are rematched so freed functions are
+// either reallocated or the requests verifiably remain queued.
+func (s *Service) Release(allocationID string) (ReleaseResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	view := s.Store.View()
-	record, ok := view.Manifests[allocationID]
-	if ok {
-		_ = removeManifest(record.Path, s.Publisher.Dir)
+	if _, ok := view.Allocations[allocationID]; !ok {
+		return ReleaseResult{}, fmt.Errorf("allocation %s absent", allocationID)
 	}
-	return s.Store.Release(allocationID)
+	if record, ok := view.Manifests[allocationID]; ok {
+		if err := removeManifest(record.Path, s.Publisher.Dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return ReleaseResult{}, fmt.Errorf("release %s: remove manifest: %w", allocationID, err)
+		}
+	}
+	if err := s.Store.Release(allocationID); err != nil {
+		return ReleaseResult{}, err
+	}
+	rematched, stillPending, err := s.rematchPendingLocked()
+	if err != nil {
+		return ReleaseResult{}, err
+	}
+	return ReleaseResult{Released: allocationID, Rematched: rematched, StillPending: stillPending}, nil
 }
 func removeManifest(path, dir string) error {
 	absPath, err := filepath.Abs(path)
@@ -193,7 +234,12 @@ func (s *Service) Inspect() ([]manifest.Validation, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read manifest for %s: %w", id, err)
 		}
-		out = append(out, manifest.ValidateReadback(spec, view.Inventory))
+		v := manifest.ValidateReadback(spec, view.Inventory)
+		if a, ok := view.Allocations[id]; ok && a.Stale {
+			v.Stale = true
+			v.StaleReason = a.StaleReason
+		}
+		out = append(out, v)
 	}
 	return out, nil
 }

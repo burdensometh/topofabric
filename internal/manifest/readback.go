@@ -12,6 +12,8 @@ type Validation struct {
 	Valid                 bool               `json:"valid"`
 	AllocationID          string             `json:"allocation_id"`
 	ObservationGeneration uint64             `json:"observation_generation"`
+	Stale                 bool               `json:"stale,omitempty"`
+	StaleReason           string             `json:"stale_reason,omitempty"`
 	Devices               []DeviceValidation `json:"devices"`
 	Errors                []string           `json:"errors,omitempty"`
 	Warnings              []string           `json:"warnings,omitempty"`

@@ -93,8 +93,12 @@ func (s *Store) CommitAllocation(a model.Allocation) error {
 		if owner := s.snapshot.Reserved[id]; owner != "" {
 			return fmt.Errorf("function %s reserved by %s", id, owner)
 		}
-		if _, ok := s.snapshot.Inventory.Functions[id]; !ok {
+		f, ok := s.snapshot.Inventory.Functions[id]
+		if !ok {
 			return fmt.Errorf("function %s absent", id)
+		}
+		if f.Health != model.Healthy {
+			return fmt.Errorf("function %s is %s", id, f.Health)
 		}
 	}
 	e, err := s.journal.Append(eventAllocation, a)
@@ -178,14 +182,16 @@ func (s *Store) apply(e Event) error {
 		}
 		s.snapshot.Inventory = model.CloneInventory(v)
 		for id, a := range s.snapshot.Allocations {
-			for _, fid := range a.FunctionIDs {
-				f, ok := v.Functions[fid]
-				if !ok || f.Health != model.Healthy {
-					a.Stale = true
-					a.StaleReason = "function missing or unhealthy in generation"
-					s.snapshot.Allocations[id] = a
-					break
-				}
+			if a.Stale {
+				// Stale is terminal until explicit release: keep the
+				// first-cause reason so later observations cannot rewrite
+				// why (or when) the allocation went stale.
+				continue
+			}
+			if reason := staleCause(v, a); reason != "" {
+				a.Stale = true
+				a.StaleReason = reason
+				s.snapshot.Allocations[id] = a
 			}
 		}
 	case eventAllocation:
@@ -243,6 +249,23 @@ func (s *Store) apply(e Event) error {
 		return fmt.Errorf("unknown event type %s", e.Type)
 	}
 	return nil
+}
+
+// staleCause explains why an allocation can no longer be served under the
+// inventory just observed, or returns "" when every function is still
+// present and healthy. The first failing function wins so the reason stays
+// deterministic for a given observation.
+func staleCause(inv model.Inventory, a model.Allocation) string {
+	for _, fid := range a.FunctionIDs {
+		f, ok := inv.Functions[fid]
+		if !ok {
+			return fmt.Sprintf("function %s missing from observation generation %d", fid, inv.Generation)
+		}
+		if f.Health != model.Healthy {
+			return fmt.Sprintf("function %s is %s in observation generation %d", fid, f.Health, inv.Generation)
+		}
+	}
+	return ""
 }
 
 func cloneSnapshot(in Snapshot) Snapshot {

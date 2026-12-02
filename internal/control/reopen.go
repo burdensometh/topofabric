@@ -18,6 +18,8 @@ type ReopenAllocation struct {
 	ManifestPath string   `json:"manifest_path"`
 	SHA256       string   `json:"sha256"`
 	Valid        bool     `json:"valid"`
+	Stale        bool     `json:"stale,omitempty"`
+	StaleReason  string   `json:"stale_reason,omitempty"`
 	Warnings     []string `json:"warnings,omitempty"`
 }
 
@@ -36,6 +38,10 @@ func Reopen(dir string) (*state.Store, ReopenReport, error) {
 	for _, id := range ids {
 		record, ok := view.Manifests[id]
 		item := ReopenAllocation{ID: id}
+		if a := view.Allocations[id]; a.Stale {
+			item.Stale = true
+			item.StaleReason = a.StaleReason
+		}
 		if !ok {
 			item.Valid = false
 			report.Errors = append(report.Errors, fmt.Sprintf("allocation %s has no manifest record", id))
