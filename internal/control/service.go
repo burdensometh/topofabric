@@ -44,19 +44,28 @@ func (s *Service) Observe(scanner discovery.Scanner) (model.Inventory, error) {
 func (s *Service) Allocate(req model.Request) (model.Receipt, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.allocateLocked(req, true)
+	return s.allocateLocked(req, true, nil)
 }
 
-func (s *Service) allocateLocked(req model.Request, queueOnFailure bool) (model.Receipt, error) {
+func (s *Service) allocateLocked(req model.Request, queueOnFailure bool, batch *matcher.ReusingMatcher) (model.Receipt, error) {
 	view := s.Store.View()
 	if view.Inventory.Generation == 0 {
 		return model.Receipt{}, errors.New("no inventory observed")
 	}
-	graph, err := topology.Build(view.Inventory)
-	if err != nil {
-		return model.Receipt{}, err
+	var result matcher.Result
+	var err error
+	if batch != nil && batch.Graph != nil && batch.Graph.Generation == view.Inventory.Generation {
+		// One queue reconfiguration shares a topology and its reused candidate
+		// catalog; occupancy still comes from the fresh store view so requests
+		// committed earlier in this drain are visible to later matches.
+		result, err = batch.Match(req, view.Reserved)
+	} else {
+		graph, gerr := topology.Build(view.Inventory)
+		if gerr != nil {
+			return model.Receipt{}, gerr
+		}
+		result, err = (matcher.Matcher{Graph: graph, Reserved: view.Reserved}).Match(req)
 	}
-	result, err := (matcher.Matcher{Graph: graph, Reserved: view.Reserved}).Match(req)
 	if err != nil {
 		if !queueOnFailure {
 			return model.Receipt{}, err
@@ -131,9 +140,18 @@ func (s *Service) SetHealth(functionID string, health model.Health) (HealthResul
 		}
 	}
 	sort.Strings(result.StaleAllocations)
+	// This single health observation is one queue reconfiguration: build the
+	// topology once and let the consecutive pending requests share its
+	// constraint-keyed candidate catalog. A later NUMA/PF update observes a new
+	// inventory generation and creates a fresh planner/cache here.
+	drainGraph, err := topology.Build(next.Inventory)
+	if err != nil {
+		return HealthResult{}, err
+	}
+	planner := matcher.NewReusingMatcher(drainGraph)
 	for _, id := range next.PendingIDs() {
 		p := next.Pending[id]
-		receipt, err := s.allocateLocked(p.Request, false)
+		receipt, err := s.allocateLocked(p.Request, false, planner)
 		if err != nil {
 			result.StillPending = append(result.StillPending, id)
 			continue

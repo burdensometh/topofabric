@@ -11,6 +11,89 @@ import (
 
 var ErrNoMatch = errors.New("no device group satisfies request")
 
+// NoMatchError carries the distinguish-able reasons why a request could not be
+// placed. It wraps ErrNoMatch so errors.Is(err, ErrNoMatch) keeps working,
+// while callers can inspect Rejected (per-reason function/group counts) and
+// the stable ReasonCodes.
+type NoMatchError struct {
+	RequestID  string         `json:"request_id,omitempty"`
+	Eligible   int            `json:"eligible"`
+	Considered int            `json:"considered"`
+	Rejected   map[string]int `json:"rejected"`
+}
+
+func (e *NoMatchError) Error() string {
+	return fmt.Sprintf("%s: eligible=%d rejected=%v", ErrNoMatch, e.Eligible, e.Rejected)
+}
+
+func (e *NoMatchError) Unwrap() error { return ErrNoMatch }
+
+// ReasonCodes returns the non-zero rejection reason keys in stable order.
+// The keys are the same codes produced by Matcher.filter ("unhealthy",
+// "reserved", "vendor", "device", "driver", "physical-function", "alias")
+// and by group validation ("group-constraint").
+func (e *NoMatchError) ReasonCodes() []string {
+	out := make([]string, 0, len(e.Rejected))
+	for reason, n := range e.Rejected {
+		if n > 0 {
+			out = append(out, reason)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+var reasonPriority = map[string]int{
+	"group-constraint":  0,
+	"reserved":          1,
+	"unhealthy":         2,
+	"alias":             3,
+	"vendor":            4,
+	"device":            5,
+	"driver":            6,
+	"physical-function": 7,
+}
+
+// PrimaryReason picks the single most actionable reason: the rejection class
+// with the largest count, with a fixed priority and lexical tie-break so the
+// answer is deterministic across runs.
+func (e *NoMatchError) PrimaryReason() string {
+	if len(e.Rejected) == 0 {
+		return "no-candidate-group"
+	}
+	reasons := e.ReasonCodes()
+	best := reasons[0]
+	for _, r := range reasons[1:] {
+		bc, rc := e.Rejected[best], e.Rejected[r]
+		bp, rp := reasonPriority[best], reasonPriority[r]
+		if rc > bc || (rc == bc && (rp < bp || (rp == bp && r < best))) {
+			best = r
+		}
+	}
+	return best
+}
+
+// AsNoMatch returns the structured no-match diagnostic when err is (or wraps)
+// a *NoMatchError.
+func AsNoMatch(err error) (*NoMatchError, bool) {
+	var nm *NoMatchError
+	if errors.As(err, &nm) {
+		return nm, true
+	}
+	return nil, false
+}
+
+// PrimaryReason classifies any matcher error into a stable reason code.
+func PrimaryReason(err error) string {
+	if nm, ok := AsNoMatch(err); ok {
+		return nm.PrimaryReason()
+	}
+	if err != nil {
+		return "error"
+	}
+	return ""
+}
+
 type Result struct {
 	FunctionIDs []string       `json:"function_ids"`
 	Score       Score          `json:"score"`
@@ -92,7 +175,7 @@ func (m Matcher) Match(req model.Request) (Result, error) {
 	}
 	walk(0)
 	if !found {
-		return Result{}, fmt.Errorf("%w: eligible=%d rejected=%v", ErrNoMatch, len(eligible), rejected)
+		return Result{}, &NoMatchError{RequestID: req.ID, Eligible: len(eligible), Considered: best.Considered, Rejected: rejected}
 	}
 	best.Rejected = rejected
 	return best, nil
