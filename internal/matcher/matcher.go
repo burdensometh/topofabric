@@ -99,11 +99,18 @@ func (m Matcher) Match(req model.Request) (Result, error) {
 }
 
 func (m Matcher) filter(f model.Function, r model.Request) string {
-	if f.Health != model.Healthy {
-		return "unhealthy"
-	}
 	if owner := m.Reserved[f.ID]; owner != "" && owner != r.ID {
 		return "reserved"
+	}
+	return m.eligible(f, r)
+}
+
+// eligible applies every request constraint except the reservation check,
+// which differs for replacement matching where the allocation's own held
+// devices are a fixed kept set rather than candidates.
+func (m Matcher) eligible(f model.Function, r model.Request) string {
+	if f.Health != model.Healthy {
+		return "unhealthy"
 	}
 	if !member(f.Vendor, r.AllowedVendors) {
 		return "vendor"
@@ -270,6 +277,18 @@ func referenceGroupValid(graph *topology.Graph, ids []string, req model.Request)
 	if len(ids) != req.Count {
 		return false
 	}
+	if !pairwiseGroupValid(graph, ids, req) {
+		return false
+	}
+	if req.RequireSameIOMMU {
+		return graph.ValidateIOMMUClosure(ids) == nil
+	}
+	return true
+}
+
+// pairwiseGroupValid checks the pairwise placement constraints for an
+// arbitrary-sized group (used while a replacement group is being assembled).
+func pairwiseGroupValid(graph *topology.Graph, ids []string, req model.Request) bool {
 	for i := 0; i < len(ids); i++ {
 		a := graph.Functions[ids[i]]
 		for j := i + 1; j < len(ids); j++ {
@@ -284,9 +303,6 @@ func referenceGroupValid(graph *topology.Graph, ids []string, req model.Request)
 				return false
 			}
 		}
-	}
-	if req.RequireSameIOMMU {
-		return graph.ValidateIOMMUClosure(ids) == nil
 	}
 	return true
 }

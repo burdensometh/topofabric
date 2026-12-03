@@ -75,7 +75,7 @@ func (s *Service) allocateLocked(req model.Request, queueOnFailure bool) (model.
 			nodes[alias] = path
 		}
 	}
-	a := model.Allocation{ID: allocationID, RequestID: req.ID, ObservationGeneration: view.Inventory.Generation, ManifestGeneration: view.Sequence + 2, FunctionIDs: result.FunctionIDs, ResolvedNodes: nodes, CreatedAt: s.now()}
+	a := model.Allocation{ID: allocationID, RequestID: req.ID, Constraints: &req, ObservationGeneration: view.Inventory.Generation, ManifestGeneration: view.Sequence + 2, FunctionIDs: result.FunctionIDs, ResolvedNodes: nodes, CreatedAt: s.now()}
 	if err := s.Store.CommitAllocation(a); err != nil {
 		return model.Receipt{}, err
 	}

@@ -19,6 +19,10 @@ const (
 	eventQueued          = "request.queued"
 	eventDequeued        = "request.dequeued"
 	eventManifest        = "manifest.published"
+
+	eventReplacementStart     = "replacement.started"
+	eventReplacementPublished = "replacement.published"
+	eventReplacementCommitted = "replacement.committed"
 )
 
 type ManifestRecord struct {
@@ -29,12 +33,13 @@ type ManifestRecord struct {
 	PublishedAt  time.Time `json:"published_at"`
 }
 type Snapshot struct {
-	Inventory   model.Inventory             `json:"inventory"`
-	Allocations map[string]model.Allocation `json:"allocations"`
-	Pending     map[string]model.Pending    `json:"pending"`
-	Reserved    map[string]string           `json:"reserved"`
-	Manifests   map[string]ManifestRecord   `json:"manifests"`
-	Sequence    uint64                      `json:"sequence"`
+	Inventory    model.Inventory             `json:"inventory"`
+	Allocations  map[string]model.Allocation `json:"allocations"`
+	Pending      map[string]model.Pending    `json:"pending"`
+	Reserved     map[string]string           `json:"reserved"`
+	Manifests    map[string]ManifestRecord   `json:"manifests"`
+	Replacements map[string]Replacement      `json:"replacements"`
+	Sequence     uint64                      `json:"sequence"`
 }
 type Store struct {
 	mu       sync.RWMutex
@@ -60,7 +65,7 @@ func Open(dir string) (*Store, error) {
 	return s, nil
 }
 func emptySnapshot() Snapshot {
-	return Snapshot{Allocations: map[string]model.Allocation{}, Pending: map[string]model.Pending{}, Reserved: map[string]string{}, Manifests: map[string]ManifestRecord{}}
+	return Snapshot{Allocations: map[string]model.Allocation{}, Pending: map[string]model.Pending{}, Reserved: map[string]string{}, Manifests: map[string]ManifestRecord{}, Replacements: map[string]Replacement{}}
 }
 func (s *Store) Close() error      { return s.journal.Close() }
 func (s *Store) Journal() *Journal { return s.journal }
@@ -239,6 +244,26 @@ func (s *Store) apply(e Event) error {
 			return err
 		}
 		s.snapshot.Manifests[r.AllocationID] = r
+	case eventReplacementStart, eventReplacementPublished:
+		var r Replacement
+		if err := json.Unmarshal(e.Payload, &r); err != nil {
+			return err
+		}
+		r.KeptIDs = append([]string(nil), r.KeptIDs...)
+		r.FunctionIDs = append([]string(nil), r.FunctionIDs...)
+		if r.NewManifest != nil {
+			nm := *r.NewManifest
+			r.NewManifest = &nm
+		}
+		s.snapshot.Replacements[r.ID] = r
+	case eventReplacementCommitted:
+		var r Replacement
+		if err := json.Unmarshal(e.Payload, &r); err != nil {
+			return err
+		}
+		if err := s.applyReplacementCommitted(r); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("unknown event type %s", e.Type)
 	}
@@ -252,6 +277,14 @@ func cloneSnapshot(in Snapshot) Snapshot {
 	for k, v := range in.Allocations {
 		v.FunctionIDs = append([]string(nil), v.FunctionIDs...)
 		v.ResolvedNodes = cloneStringMap(v.ResolvedNodes)
+		if v.Constraints != nil {
+			c := *v.Constraints
+			if c.PreferredNUMA != nil {
+				n := *c.PreferredNUMA
+				c.PreferredNUMA = &n
+			}
+			v.Constraints = &c
+		}
 		out.Allocations[k] = v
 	}
 	out.Pending = map[string]model.Pending{}
@@ -262,6 +295,16 @@ func cloneSnapshot(in Snapshot) Snapshot {
 	out.Manifests = map[string]ManifestRecord{}
 	for k, v := range in.Manifests {
 		out.Manifests[k] = v
+	}
+	out.Replacements = map[string]Replacement{}
+	for k, v := range in.Replacements {
+		v.KeptIDs = append([]string(nil), v.KeptIDs...)
+		v.FunctionIDs = append([]string(nil), v.FunctionIDs...)
+		if v.NewManifest != nil {
+			nm := *v.NewManifest
+			v.NewManifest = &nm
+		}
+		out.Replacements[k] = v
 	}
 	return out
 }

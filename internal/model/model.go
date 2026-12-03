@@ -65,6 +65,7 @@ type Request struct {
 type Allocation struct {
 	ID                    string            `json:"id"`
 	RequestID             string            `json:"request_id"`
+	Constraints           *Request          `json:"constraints,omitempty"`
 	ObservationGeneration uint64            `json:"observation_generation"`
 	ManifestGeneration    uint64            `json:"manifest_generation"`
 	FunctionIDs           []string          `json:"function_ids"`
